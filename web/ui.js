@@ -230,7 +230,8 @@ function tasks() {
 }
 function tg() {
   const status={sent:'Доставлено в Telegram',demo:'Тестовая лента',queued:'В очереди',sending:'Отправляется',failed:'Ошибка доставки'};
-  return head('Telegram',S.telegram?'Бот подключён к личному чату руководителя.':'Локальная лента для демонстрации сообщений и решений.',button('morning','Отправить план дня','plane','primary'))+
+  return head('Telegram',S.telegram?'Бот подключён к личному чату руководителя.':'Планы дня и проверка утверждения протокола.',
+    `<div class="btn-row">${button('morning','Отправить план дня','plane')}${S.readiness.botConfigured?button('telegram-trial','Проверить в своём Telegram','plane','primary'):''}</div>`)+
     `<div class="stack">${S.tele.length?S.tele.map(item=>{
       const pending=item.kind==='approval'&&S.draft?.status==='pending'&&S.draft.id===item.ref;
       const options=pending&&!S.telegram?`<div class="btn-row">${button('approve','Утвердить','check','primary',{id:item.ref})}${button('reject','Вернуть на правку','cross','',{id:item.ref})}</div>`:'';
@@ -292,7 +293,7 @@ function pitch() {
         goto(r,a,'chevron'),done?'check':'play'))))}
     </div><div class="stack">${card('Готовность к живому показу','Статус подключений и локальные проверки',rows([
       row('Извлечение из стенограммы',model,'','document'),
-      row('Telegram',bot,'','plane'),
+      row('Telegram',bot,S.readiness.botConfigured?button('telegram-trial','Проверить от лица жюри','plane','soft'):'','plane'),
       row('Zoom','Компьютер и звук проверяются в реальной комнате',button('avatar-stage','Окно аватара','video','soft'),'video'),
       row('Outlook','Тестовая папка с .eml и .ics','','mail')]))}
     ${card('Замеры прогона','Метрики набора и текущего черновика',rows([
@@ -349,6 +350,34 @@ function modal(title,sub,body) {
   if(!dialog.open)dialog.showModal();
 }
 function close() {if(q('#dialog').open)q('#dialog').close();}
+async function openTelegramTrial() {
+  const init = (p) => ({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({payload:p})});
+  const info=await request('/api/telegram-trial',init({}));
+  modal('Проверка в вашем Telegram','План и протокол будут отправлены в ваш личный чат.',
+    `<div class="stack"><a class="button primary" href="${esc(info.url)}" target="_blank" rel="noopener">${icon('plane')} Открыть бота</a>
+    <p class="quiet">Нажмите Start в Telegram. Когда придёт протокол, выберите «Утвердить» и вернитесь в это окно.</p>
+    <div id="telegram-trial-status" class="notice" role="status">Ожидается Start</div></div>`);
+  const output=q('#telegram-trial-status');
+  const statuses={queued:'в очереди',sending:'отправляется',sent:'доставлено',failed:'ошибка доставки'};
+  async function poll() {
+    if(!output.isConnected||!q('#dialog').open)return;
+    try {
+      const result=await request('/api/telegram-trial-status',init({token:info.token}));
+      if(!result.bound){setTimeout(poll,1500);return;}
+      output.textContent='Чат подключён. План дня '+(statuses[result.plan]||result.plan)+
+        '. Протокол '+(statuses[result.protocol]||result.protocol)+'.';
+      if(result.approval==='approved'){
+        output.textContent+=' Утверждено в Telegram. Создано задач: '+result.tasks+
+          ', встреч: '+result.meetings+', писем в тестовом Outlook: '+result.emails+'.';
+        return;
+      }
+      if(result.approval==='draft'){output.textContent+=' Протокол возвращён на правку.';return;}
+      if(result.plan==='failed'||result.protocol==='failed')return;
+    } catch(e){output.textContent=e.message;return;}
+    setTimeout(poll,1500);
+  }
+  poll();
+}
 function editMemory() {
   modal('Запомнить правку','Выберите предпочтение для текущего и будущих протоколов.',
     `<div class="stack"><div class="card action-card"><h3>Поручения сначала</h3><p class="quiet">Начинать с поручений и писать в порядке «ответственный → действие → срок».</p><br>${button('save-memory','Применить и запомнить','memory','primary',{rule:'owners_first'})}</div>
@@ -438,6 +467,10 @@ d.addEventListener('click',async ev=>{
       case 'demo-dialogue':
         meetingInput.notes=name==='demo-dialogue'?S.demoDialogue:S.demoTranscript;
         q('#draft-form textarea').value=meetingInput.notes;
+        break;
+      case 'telegram-trial':
+        b.disabled=true;
+        try {await openTelegramTrial();} finally {b.disabled=false;}
         break;
       case 'readiness':
         b.disabled=true;

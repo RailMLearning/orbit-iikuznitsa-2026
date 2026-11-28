@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -32,7 +33,7 @@ import audio_notes
 def load_config():
     env = ROOT / '.env'
     allowed = {'ORBIT_TELEGRAM_TOKEN', 'ORBIT_MODEL_URL', 'ORBIT_MODEL', 'ORBIT_MODEL_KEY', 'ORBIT_SCHEDULE',
-               'ORBIT_PUBLIC_HOST', 'ORBIT_DEMO_PASSWORD'}
+               'ORBIT_PUBLIC_HOST', 'ORBIT_DEMO_PASSWORD', 'ORBIT_REVIEW_TELEGRAM'}
     if env.exists() and os.environ.get('ORBIT_IGNORE_ENV') != '1':
         for line in env.read_text(encoding='utf-8').splitlines():
             key, sep, value = line.partition('=')
@@ -51,6 +52,7 @@ SCHEDULE = os.environ.get('ORBIT_SCHEDULE', '') == '1'
 WEB = ROOT / 'web'
 PUBLIC_HOST = os.environ.get('ORBIT_PUBLIC_HOST', '')
 DEMO_PASSWORD = os.environ.get('ORBIT_DEMO_PASSWORD', '')
+REVIEW_TELEGRAM = os.environ.get('ORBIT_REVIEW_TELEGRAM') == '1'
 
 
 def now():
@@ -74,6 +76,8 @@ def setup():
     DB.parent.mkdir(exist_ok=True)
     with database(True) as db:
         db.execute('CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, state TEXT NOT NULL)')
+        db.execute('''CREATE TABLE IF NOT EXISTS telegram_trials (
+            token TEXT PRIMARY KEY, profile_id TEXT UNIQUE NOT NULL, opened REAL NOT NULL, bound INTEGER NOT NULL DEFAULT 0)''')
         if not db.execute('SELECT 1 FROM profiles LIMIT 1').fetchone():
             save(db, 'ivan', seed())
 
@@ -363,11 +367,17 @@ def new_profile(raw, day):
     return state
 
 
+def normal_profile_id(pid):
+    if not isinstance(pid, str) or pid.startswith('jury-'):
+        raise ValueError('Профиль не найден')
+    return pid
+
+
 def view(db, pid, day):
-    state = load(db, pid)
+    state = load(db, normal_profile_id(pid))
     events, overdue, digest, rows, metrics = day_view(state, day)
     return dict(profile=state['profile'], id=pid, demoDay=DEMO_DAY, date=day.isoformat(),
-                profiles=[dict(id=i, name=json.loads(s)['profile']['name']) for i,s in db.execute('SELECT id,state FROM profiles')],
+                profiles=[dict(id=i, name=json.loads(s)['profile']['name']) for i,s in db.execute("SELECT id,state FROM profiles WHERE id NOT LIKE 'jury-%'")],
                 inbox=rows, metrics=metrics, week=weekly(state, day, rows), events=events,
                 calendar=sorted(state['events'], key=lambda e: e['start']), overdue=overdue,
                 decisions=[dict(items=[r['id'] for r in g], subject=g[0]['subject'],
@@ -393,6 +403,75 @@ def telegram(method, payload=None, timeout=25):
         raise RuntimeError('Telegram отклонил запрос')
     return result['result']
 
+
+
+def create_telegram_trial():
+    if not TELEGRAM_TOKEN:
+        raise ValueError('Тестовый бот пока не подключён')
+    with database() as db:
+        if db.execute('SELECT COUNT(*) FROM telegram_trials WHERE opened>?', (time.time()-60,)).fetchone()[0] >= 15:
+            raise ValueError('Слишком много новых проверок. Повторите через минуту.')
+    try:
+        bot = telegram('getMe', timeout=5)['username']
+    except (OSError, KeyError, RuntimeError) as exc:
+        raise ValueError('Тестовый бот недоступен') from exc
+    if not re.fullmatch(r'[A-Za-z0-9_]{5,32}', bot):
+        raise ValueError('Имя бота не прочитано')
+    token = secrets.token_urlsafe(18)
+    profile_id = 'jury-' + uuid.uuid4().hex[:12]
+    with database(True) as db:
+        opened = time.time()
+        if db.execute('SELECT COUNT(*) FROM telegram_trials WHERE opened>?', (opened-60,)).fetchone()[0] >= 15:
+            raise ValueError('Слишком много новых проверок. Повторите через минуту.')
+        db.execute('INSERT INTO telegram_trials(token,profile_id,opened) VALUES(?,?,?)',
+                   (token,profile_id,opened))
+    return dict(token=token, url=f'https://t.me/{bot}?start=orbitcheck_{token}')
+
+
+def telegram_trial_status(token):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{24}', str(token)):
+        raise ValueError('Проверка не найдена')
+    with database() as db:
+        row = db.execute('SELECT profile_id,bound FROM telegram_trials WHERE token=? AND opened>?',
+                         (token,time.time()-7200)).fetchone()
+        if not row:
+            raise ValueError('Проверка истекла. Откройте новую.')
+        if not row[1]:
+            return dict(bound=False)
+        state = load(db,row[0])
+        return dict(bound=True, plan=next(m['delivery'] for m in state['tele'] if m['kind']=='morning'),
+                    protocol=next(m['delivery'] for m in state['tele'] if m['kind']=='approval'),
+                    approval=state['draft']['status'], emails=len(state['outbox']),
+                    tasks=sum(t['source']==state['draft']['title'] for t in state['tasks']),
+                    meetings=sum(e['id']==state['draft']['id']+'-event' for e in state['events']))
+
+
+def bind_telegram_trial(message_from_bot):
+    chat = message_from_bot.get('chat', {})
+    sender = message_from_bot.get('from', {}).get('id')
+    text = message_from_bot.get('text') or ''
+    match = re.fullmatch(r'/start orbitcheck_([A-Za-z0-9_-]{24})', text)
+    if not match or chat.get('type')!='private' or sender is None or sender!=chat.get('id'):
+        return False
+    token = match.group(1)
+    with database(True) as db:
+        row = db.execute('SELECT profile_id FROM telegram_trials WHERE token=? AND bound=0 AND opened>?',
+                         (token,time.time()-7200)).fetchone()
+        if not row:
+            return False
+        day = date.fromisoformat('2026-12-08')
+        state = new_profile(dict(name='Проверка жюри',role='Руководитель',telegram_chat=str(sender),example=True),day)
+        morning(state, day)
+        title = 'Контроль пилота · проверка жюри'
+        notes = ('Решение: Согласовали проверку переноса задач в ORBIT.\n'
+                 'Задача: Тестовый исполнитель | 2026-12-09 | Проверить создание поручения.\n'
+                 'Встреча: 2026-12-10 11:00 | 30 | Проверить перенос встречи')
+        state['meeting'] = dict(id=uuid.uuid4().hex[:12], title=title, started=now(), prior=[])
+        draft_protocol(state,notes,title,'jury@orbit.example',parse_notes(notes))
+        request_approval(state)
+        save(db,row[0],state)
+        db.execute('UPDATE telegram_trials SET bound=1 WHERE token=?',(token,))
+    return True
 
 def send_one():
     with database(True) as db:
@@ -439,6 +518,9 @@ def callback(query):
         sender = str(query['from']['id'])
         with database(True) as db:
             state = load(db, pid)
+            if pid.startswith('jury-') and not db.execute(
+                    'SELECT 1 FROM telegram_trials WHERE profile_id=? AND opened>?', (pid,time.time()-7200)).fetchone():
+                raise ValueError('Проверка истекла. Откройте новую.')
             if chat != sender or state['profile']['telegram_chat'] != sender:
                 raise ValueError(result)
             if action == 'a':
@@ -463,6 +545,8 @@ def telegram_loop():
                 if query := update.get('callback_query'):
                     callback(query)
                 if msg := update.get('message'):
+                    if bind_telegram_trial(msg):
+                        continue
                     if msg['chat']['type'] == 'private' and msg.get('text') in ('/start', '/id'):
                         telegram('sendMessage', dict(chat_id=msg['chat']['id'],
                                  text='ORBIT · ИИ-помощник. ID личного чата: ' + str(msg['chat']['id'])))
@@ -475,7 +559,7 @@ def delivery_loop():
         try:
             if SCHEDULE:
                 with database(True) as db:
-                    for pid, raw in db.execute('SELECT id,state FROM profiles').fetchall():
+                    for pid, raw in db.execute("SELECT id,state FROM profiles WHERE id NOT LIKE 'jury-%'").fetchall():
                         state = json.loads(raw)
                         p = state['profile']
                         local = datetime.now(ZoneInfo(p['timezone']))
@@ -598,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.output(view(db, query.get('profile','ivan'), date.fromisoformat(query.get('day', DEMO_DAY))))
                     return
                 if url.path in ('/api/eml', '/api/ics'):
-                    state = load(db, query.get('profile','ivan'))
+                    state = load(db, normal_profile_id(query.get('profile','ivan')))
                     item = next((item for item in state['outbox'] if item['id'] == query.get('id')), None)
                     if not item:
                         raise ValueError('Отправление не найдено')
@@ -647,9 +731,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('Запрос слишком велик или пуст')
             request = json.loads(self.rfile.read(length))
             action = urlparse(self.path).path.removeprefix('/api/')
-            pid = request.get('profile', 'ivan')
+            pid = normal_profile_id(request.get('profile', 'ivan'))
             day = date.fromisoformat(request.get('day', DEMO_DAY))
             payload = request.get('payload') or {}
+            if action == 'telegram-trial':
+                self.output(create_telegram_trial())
+                return
+            if action == 'telegram-trial-status':
+                self.output(telegram_trial_status(payload.get('token')))
+                return
+            if REVIEW_TELEGRAM and action in ('profile-create','profile-save'):
+                payload = dict(payload,telegram_chat='')
             if action == 'avatar-audio':
                 if payload.get('enabled') is True:
                     start_microphone()
