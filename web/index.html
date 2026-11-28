@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#10162d">
+<title>ORBIT — цифровой помощник руководителя</title>
+<link rel="stylesheet" href="/styles.css">
+<script src="/avatar.js" defer></script>
+<script src="/ui.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <a href="#home" class="brand" aria-label="ORBIT, обзор">
+      <span class="brand-icon"><i></i><b></b></span><span>ORBIT<small>Цифровой аватар</small></span>
+    </a>
+    <div class="side-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
+    <nav id="navigation" aria-label="Разделы"></nav>
+    <div class="sidebar-bottom"><div class="side-label">НАСТРОЙКИ</div><nav id="settings" aria-label="Настройки"></nav>
+      <button id="profile-control" class="profile-control" type="button"></button>
+    </div>
+  </aside>
+  <div class="workspace">
+    <header class="top"><div id="breadcrumb"></div><div class="top-actions"><button class="chip" data-action="toggle-demo"><i></i> Демо на данных трека</button><button class="icon-button" data-route="telegram" title="Открыть Telegram" aria-label="Открыть Telegram" id="top-bell"></button></div></header>
+    <main id="main" tabindex="-1"><div class="loading">Загружаем рабочее пространство…</div></main>
+    <footer id="footer" class="footer"></footer>
+  </div>
+</div>
+<dialog id="dialog"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

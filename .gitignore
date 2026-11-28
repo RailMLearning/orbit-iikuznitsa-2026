@@ -1,0 +1,10 @@
+data/*
+!data/.keep
+.env
+__pycache__/
+*.pyc
+materials/.drive.html
+
+.venv/
+materials/
+submission/
